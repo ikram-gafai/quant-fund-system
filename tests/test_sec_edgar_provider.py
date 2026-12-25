@@ -813,6 +813,24 @@ class TestPointInTime(unittest.TestCase):
         ))
         self.assertEqual([r.debt_equity for r in rows], [None, 0.6])
 
+    def test_preferred_tag_adopted_later_does_not_delay_earlier_periods(self):
+        # Seen live: Cigna reported ProfitLoss for years before it first
+        # filed NetIncomeLoss. Reading only the newer tag would date every
+        # earlier period to that later filing.
+        rows = self._rows(_company_facts(
+            ProfitLoss=[_fact("2024-12-31", 100, "2025-02-20", start="2024-01-01")],
+            NetIncomeLoss=[
+                _fact("2024-12-31", 90, "2025-05-01", start="2024-01-01"),
+                _fact("2025-03-31", 30, "2025-05-01", start="2025-01-01"),
+            ],
+            StockholdersEquity=[
+                _fact("2024-12-31", 1000, "2025-02-20"),
+                _fact("2025-03-31", 1000, "2025-05-01"),
+            ],
+        ))
+        self.assertEqual([(r.filed_date, r.roe) for r in rows],
+                         [(date(2025, 2, 20), 0.1), (date(2025, 5, 1), 0.03)])
+
     def test_version_choice_does_not_depend_on_edgar_listing_order(self):
         # Seen live: WMT lists some facts out of filing order.
         facts = self._restated_history()

@@ -55,6 +55,7 @@ from .price_provider_base import FundamentalsRow, PriceProviderError
 
 EDGAR_BASE_URL = "https://data.sec.gov/api/xbrl/companyfacts"
 REQUEST_TIMEOUT_SECONDS = 30
+_ALL_FILINGS = date.max.isoformat()  # a `known_on` that hides nothing
 
 # Candidate XBRL concept tags per target value, tried in order — see
 # module docstring re: inconsistent tagging across companies/taxonomies.
@@ -332,14 +333,19 @@ class _KnownFacts:
 
 
 def _collect_known_facts(us_gaap: dict, dei: dict, known_on: str) -> _KnownFacts:
-    """`known_on` limits which VERSIONS of a fact are visible, never which
-    tag is read: that is chosen per company from its whole history (see
-    _tag_in_use). Re-choosing at each date would let a fallback stand in
-    for a tag the company simply hadn't adopted yet."""
+    """Both the facts and the choice between candidate tags are limited to
+    what had been filed by `known_on`. A tag the company adopts later must
+    not hide what it was already reporting under another (confirmed: Cigna
+    first filed NetIncomeLoss in 2026, after years of ProfitLoss).
+
+    Two fallbacks do look at every filing, because they'd otherwise fill a
+    gap with something of a different kind: current liabilities standing in
+    for the total, and equity dates standing in for net income's. Both can
+    only leave a value out, never let a later one in."""
     net_income = _collect_duration_facts(us_gaap, _NET_INCOME_TAGS, known_on)
     equity = _collect_instant_facts(us_gaap, _EQUITY_TAGS, known_on)
     liabilities = _collect_instant_facts(us_gaap, _LIABILITIES_TAGS, known_on)
-    if _tag_in_use(us_gaap, _LIABILITIES_TAGS) is None:
+    if _tag_in_use(us_gaap, _LIABILITIES_TAGS, _ALL_FILINGS) is None:
         # Combined tag missing entirely (confirmed: WMT) — fall back to
         # summing the split current/noncurrent pieces. Only produces a
         # value for dates where at least one side is present; treats
@@ -373,13 +379,11 @@ def _collect_known_facts(us_gaap: dict, dei: dict, known_on: str) -> _KnownFacts
     shares_us_gaap = _collect_share_counts(us_gaap, _SHARES_OUTSTANDING_TAGS, known_on)
     shares_dei = _collect_share_counts(dei, _SHARES_OUTSTANDING_DEI_TAGS, known_on)
     shares = {**shares_dei, **shares_us_gaap}
-    has_us_gaap = _tag_in_use(us_gaap, _SHARES_OUTSTANDING_TAGS) is not None
-    has_dei = _tag_in_use(dei, _SHARES_OUTSTANDING_DEI_TAGS) is not None
-    if has_us_gaap and has_dei:
+    if shares_us_gaap and shares_dei:
         shares_source = "us-gaap+dei (merged)"
-    elif has_us_gaap:
+    elif shares_us_gaap:
         shares_source = "us-gaap"
-    elif has_dei:
+    elif shares_dei:
         shares_source = "dei"
     else:
         # Weighted-average is a DURATION concept, not instant — approximates
@@ -391,7 +395,7 @@ def _collect_known_facts(us_gaap: dict, dei: dict, known_on: str) -> _KnownFacts
 
     # Net income's period ends are the anchor set — it's the most
     # universally-tagged duration concept.
-    anchor = equity if _tag_in_use(us_gaap, _NET_INCOME_TAGS) is None else net_income
+    anchor = equity if _tag_in_use(us_gaap, _NET_INCOME_TAGS, _ALL_FILINGS) is None else net_income
 
     return _KnownFacts(
         net_income=net_income,
@@ -451,44 +455,47 @@ def _periods_as_first_filed(
     return [periods[period_end] for period_end in sorted(periods)]
 
 
-def _facts_for_tag(taxonomy: dict, tag: str) -> List[dict]:
-    """Every usable fact filed under `tag`, across all its units. One with
-    no filing date isn't usable: nothing shows when it became public."""
+def _facts_for_tag(taxonomy: dict, tag: str, known_on: str) -> List[dict]:
+    """Every fact filed under `tag` on or before `known_on`, across all its
+    units. One with no filing date is never included: nothing shows when it
+    became public."""
     return [
         entry
         for unit_values in taxonomy.get(tag, {}).get("units", {}).values()
         for entry in unit_values
-        if entry.get("end") is not None and entry.get("val") is not None and entry.get("filed")
+        if entry.get("end") is not None and entry.get("val") is not None
+        and entry.get("filed") and entry["filed"] <= known_on
     ]
 
 
-def _tag_in_use(taxonomy: dict, candidate_tags: tuple) -> Optional[str]:
-    """The first candidate tag this company has ever filed a fact under."""
-    return next((tag for tag in candidate_tags if _facts_for_tag(taxonomy, tag)), None)
+def _tag_in_use(taxonomy: dict, candidate_tags: tuple, known_on: str) -> Optional[str]:
+    """The first candidate tag this company had filed a fact under by `known_on`."""
+    return next((tag for tag in candidate_tags if _facts_for_tag(taxonomy, tag, known_on)), None)
+
+
+def _latest_versions(taxonomy: dict, tag: Optional[str], known_on: str) -> Dict[str, float]:
+    """One value per period end. Several facts can share an end date: the
+    latest `start` wins (a 10-Q's three months over its year-to-date
+    figure), then the latest filing. EDGAR usually lists facts in that
+    order already, but not always (confirmed: WMT shares outstanding), so
+    it's compared here."""
+    if tag is None:
+        return {}
+    by_period = {}
+    for entry in _facts_for_tag(taxonomy, tag, known_on):
+        end = entry["end"]
+        version = (entry.get("start") or "", entry["filed"])
+        if end not in by_period or version >= by_period[end][0]:
+            by_period[end] = (version, entry["val"])
+    return {end: val for end, (_, val) in by_period.items()}
 
 
 def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple, known_on: str) -> Dict[str, float]:
     """Duration concepts (income statement items) have start+end dates.
     Keyed by `end` date — the period's closing date, used as this
     system's report_date anchor. Only facts filed on or before `known_on`
-    are visible.
-
-    Several facts can share an end date. The latest `start` wins (a
-    10-Q's three months over its year-to-date figure), then the latest
-    filing. EDGAR usually lists facts in that order already, but not
-    always (confirmed: WMT shares outstanding), so it's compared here."""
-    tag = _tag_in_use(taxonomy, candidate_tags)
-    if tag is None:
-        return {}
-    by_period = {}
-    for entry in _facts_for_tag(taxonomy, tag):
-        if entry["filed"] > known_on:
-            continue
-        end = entry["end"]
-        version = (entry.get("start") or "", entry["filed"])
-        if end not in by_period or version >= by_period[end][0]:
-            by_period[end] = (version, entry["val"])
-    return {end: val for end, (_, val) in by_period.items()}
+    are visible."""
+    return _latest_versions(taxonomy, _tag_in_use(taxonomy, candidate_tags, known_on), known_on)
 
 
 def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple, known_on: str) -> Dict[str, float]:
@@ -504,9 +511,9 @@ def _collect_share_counts(taxonomy: dict, candidate_tags: tuple, known_on: str) 
     price_history.close is split-adjusted to today, so the count it's
     multiplied by has to be too. Only helps where a later filing repeats
     the count on the new basis; other pre-split counts stay unadjusted."""
-    disclosed = _collect_duration_facts(taxonomy, candidate_tags, known_on)
-    latest = _collect_duration_facts(taxonomy, candidate_tags, known_on=date.max.isoformat())
-    return {end: latest[end] for end in disclosed}
+    tag = _tag_in_use(taxonomy, candidate_tags, known_on)
+    latest = _latest_versions(taxonomy, tag, _ALL_FILINGS)
+    return {end: latest[end] for end in _latest_versions(taxonomy, tag, known_on)}
 
 
 def _sum_period_dicts(a: Dict[str, float], b: Dict[str, float]) -> Dict[str, float]:
