@@ -69,5 +69,52 @@ class TestFetchPricePanelDecimalHandling(unittest.TestCase):
         self.assertFalse(std.isna().all())
 
 
+class TestFetchLatestFundamentals(unittest.TestCase):
+    """As-of selection over the fundamentals table (DESIGN.md §8.2)."""
+
+    Q3 = ("AAA", date(2024, 9, 30), date(2024, 11, 1), 0.10, None, None, None, None)
+    FY = ("AAA", date(2024, 12, 31), date(2025, 2, 20), 0.20, None, None, None, None)
+
+    def _latest(self, rows, as_of):
+        """Stands in for Postgres: applies the query's own filed_date
+        cutoff, and returns matches in no particular order."""
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        cursor.fetchall.side_effect = lambda: [
+            r for r in rows if r[2] <= cursor.execute.call_args.args[1][0]
+        ]
+        return data_fetch.fetch_latest_fundamentals(conn, as_of=as_of)
+
+    def test_report_is_invisible_until_the_day_it_is_filed(self):
+        rows = [self.Q3, self.FY]
+        for as_of, expected_roe in [
+            (date(2024, 12, 31), 0.10),  # period has ended, nothing filed yet
+            (date(2025, 2, 19), 0.10),
+            (date(2025, 2, 20), 0.20),
+        ]:
+            with self.subTest(as_of=as_of):
+                self.assertEqual(self._latest(rows, as_of)["roe"].tolist(), [expected_roe])
+
+    def test_no_row_before_the_first_filing(self):
+        self.assertTrue(self._latest([self.Q3], date(2024, 10, 31)).empty)
+
+    def test_newest_period_wins_when_one_filing_discloses_several(self):
+        # A company's first XBRL 10-K carries prior years too, all sharing
+        # one filed_date, so filed_date alone cannot pick the latest.
+        same_day = date(2010, 2, 26)
+        rows = [
+            ("AAA", date(2009, 12, 31), same_day, 0.3, None, None, None, None),
+            ("AAA", date(2007, 12, 31), same_day, 0.1, None, None, None, None),
+            ("AAA", date(2008, 12, 31), same_day, 0.2, None, None, None, None),
+        ]
+        latest = self._latest(rows, date(2010, 3, 1))
+        self.assertEqual(latest["report_date"].tolist(), [date(2009, 12, 31)])
+
+    def test_late_filed_older_period_does_not_displace_a_newer_one(self):
+        late_q3 = self.Q3[:2] + (date(2025, 3, 15),) + self.Q3[3:]
+        latest = self._latest([self.FY, late_q3], date(2025, 4, 1))
+        self.assertEqual(latest["report_date"].tolist(), [date(2024, 12, 31)])
+
+
 if __name__ == "__main__":
     unittest.main()

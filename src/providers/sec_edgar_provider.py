@@ -22,6 +22,13 @@ which means:
     If price_history has no data yet for a ticker (e.g. mid-backfill),
     those two fields come back None rather than blocking the whole row.
 
+Point-in-time (DESIGN.md §8.2): EDGAR repeats a period in every later
+filing that shows it as a comparative, sometimes restated, and stamps each
+copy with its own `filed` date. So filings are replayed in date order, and
+a period's row is computed once, from the filing that first disclosed it,
+using only facts filed by then. See _periods_as_first_filed(), and
+_collect_share_counts() for the one exception (stock splits).
+
 One API call (`companyfacts`) returns a company's ENTIRE XBRL history in
 one shot — much better than FMP's 3-endpoints-per-ticker design. Rate
 limit is 10 requests/second SEC-wide (not per-key — there is no key), so
@@ -38,8 +45,9 @@ import bisect
 import os
 import statistics
 import sys
-from datetime import date, datetime
-from typing import Dict, List, Optional
+from dataclasses import dataclass
+from datetime import date
+from typing import Dict, List, Optional, Tuple
 
 import requests
 
@@ -153,72 +161,14 @@ class SECEdgarProvider:
         us_gaap = facts.get("facts", {}).get("us-gaap", {})
         dei = facts.get("facts", {}).get("dei", {})
 
-        net_income_by_period = _collect_duration_facts(us_gaap, _NET_INCOME_TAGS)
-        equity_by_period = _collect_instant_facts(us_gaap, _EQUITY_TAGS)
-        liabilities_by_period = _collect_instant_facts(us_gaap, _LIABILITIES_TAGS)
-        if not liabilities_by_period:
-            # Combined tag missing entirely (confirmed: WMT) — fall back to
-            # summing the split current/noncurrent pieces. Only produces a
-            # value for dates where at least one side is present; treats
-            # a genuinely-missing side as 0 rather than dropping the period,
-            # since many balance sheets legitimately have $0 in one of these.
-            current = _collect_instant_facts(us_gaap, _LIABILITIES_CURRENT_TAGS)
-            noncurrent = _collect_instant_facts(us_gaap, _LIABILITIES_NONCURRENT_TAGS)
-            liabilities_by_period = _sum_period_dicts(current, noncurrent)
-        cash_by_period = _collect_instant_facts(us_gaap, _CASH_TAGS)
-        operating_income_by_period = _collect_duration_facts(us_gaap, _OPERATING_INCOME_TAGS)
-        depreciation_by_period = _collect_duration_facts(us_gaap, _DEPRECIATION_TAGS)
-        interest_expense_by_period = _collect_duration_facts(us_gaap, _INTEREST_EXPENSE_TAGS)
-        income_tax_by_period = _collect_duration_facts(us_gaap, _INCOME_TAX_TAGS)
-        operating_cash_flow_by_period = _collect_duration_facts(us_gaap, _OPERATING_CASH_FLOW_TAGS)
-        capex_by_period = _collect_duration_facts(us_gaap, _CAPEX_TAGS)
-        eps_by_period = _collect_duration_facts(us_gaap, _EPS_TAGS)
-        # CONFIRMED (2026-07-14, WMT): committing to whichever source is
-        # non-empty FIRST silently throws away a better-covered source.
-        # WMT's us-gaap:CommonStockSharesOutstanding has data (6 points),
-        # but ALL of it comes from annual 10-Ks (~once per fiscal year) —
-        # `if not shares_by_period` only checks "is the dict empty," so a
-        # sparse-but-present us-gaap tag blocked the code from ever
-        # checking dei:EntityCommonStockSharesOutstanding, which for WMT
-        # has 69 points (nearly one per quarter). Merging both instant
-        # sources (rather than "first non-empty wins") means whichever
-        # source actually has a value for a given date gets used; where
-        # both have a value for the SAME date, us-gaap (a real
-        # balance-sheet fact) takes precedence over dei's cover-page
-        # disclosure, which is why it's merged second (later entries in a
-        # dict-merge win).
-        shares_us_gaap = _collect_instant_facts(us_gaap, _SHARES_OUTSTANDING_TAGS)
-        shares_dei = _collect_instant_facts(dei, _SHARES_OUTSTANDING_DEI_TAGS)
-        shares_by_period = {**shares_dei, **shares_us_gaap}
-        if shares_us_gaap and shares_dei:
-            shares_source = "us-gaap+dei (merged)"
-        elif shares_us_gaap:
-            shares_source = "us-gaap"
-        elif shares_dei:
-            shares_source = "dei"
-        else:
-            shares_source = "none found"
-        if not shares_by_period:
-            # Weighted-average is a DURATION concept, not instant — approximates
-            # a point-in-time count but isn't one. Used only because nothing
-            # more precise was found; flagged via shares_source so it's
-            # traceable if the resulting market cap looks off.
-            shares_by_period = _collect_duration_facts(us_gaap, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS)
-            shares_source = "weighted-average (approximate)"
-        if not shares_by_period:
-            shares_source = "none found"
-
-        if not net_income_by_period and not equity_by_period and not eps_by_period:
+        filing_dates = _filing_dates(ticker, us_gaap)
+        if not filing_dates:
             raise PriceProviderError(
                 f"No usable XBRL facts found for {ticker} (CIK {cik}) — nothing to return.",
                 retryable=False,
             )
 
-        # Report dates: use net income's period ends as the anchor set —
-        # it's the most universally-tagged duration concept and lines up
-        # with how the `fundamentals` table's report_date/filed_date are
-        # used downstream (point-in-time factor scoring, DESIGN.md §8.2).
-        report_dates = sorted(net_income_by_period.keys()) or sorted(equity_by_period.keys())
+        periods = _periods_as_first_filed(us_gaap, dei, filing_dates)
 
         # Prefetch this ticker's ENTIRE price history in ONE query, not one
         # per XBRL period — companies with 60-100+ quarters of filing
@@ -230,7 +180,6 @@ class SECEdgarProvider:
         price_index = _fetch_price_index(conn, ticker) if conn is not None else None
 
         results = []
-        eps_history = []  # for trailing-window earnings_variance, built up in date order
         missing_field_counts = {"roe": 0, "debt_equity": 0, "ev_ebitda": 0, "fcf_yield": 0}
         # Diagnostic breakdown for WHY market cap (and therefore ev_ebitda/
         # fcf_yield) came back None — this is the ambiguity the original
@@ -249,11 +198,11 @@ class SECEdgarProvider:
         ev_ebitda_failure_reasons = {"no_market_cap": 0, "no_operating_income": 0, "no_liabilities": 0, "ok": 0}
         fcf_yield_failure_reasons = {"no_market_cap": 0, "no_operating_cash_flow": 0, "ok": 0}
 
-        for report_date_str in report_dates:
-            net_income = net_income_by_period.get(report_date_str)
-            equity = _nearest(equity_by_period, report_date_str)
-            liabilities = _nearest(liabilities_by_period, report_date_str)
-            cash = _nearest(cash_by_period, report_date_str)
+        for report_date_str, filed_date_str, known in periods:
+            net_income = known.net_income.get(report_date_str)
+            equity = _nearest(known.equity, report_date_str)
+            liabilities = _nearest(known.liabilities, report_date_str)
+            cash = _nearest(known.cash, report_date_str)
             # NOTE (confirmed 2026-07-13, ~30 tickers across every sector):
             # these four used to look up via exact-match .get(report_date_str),
             # unlike equity/liabilities/cash above which use _nearest(). XBRL
@@ -264,12 +213,11 @@ class SECEdgarProvider:
             # fields) kept working while ev_ebitda/fcf_yield (built from these)
             # kept failing for every single period, with no company-specific
             # pattern to it.
-            op_income = _nearest(operating_income_by_period, report_date_str)
-            depreciation = _nearest(depreciation_by_period, report_date_str)
-            op_cash_flow = _nearest(operating_cash_flow_by_period, report_date_str)
-            capex = _nearest(capex_by_period, report_date_str)
-            eps = _nearest(eps_by_period, report_date_str)
-            shares = _nearest_shares(shares_by_period, report_date_str)
+            op_income = _nearest(known.operating_income, report_date_str)
+            depreciation = _nearest(known.depreciation, report_date_str)
+            op_cash_flow = _nearest(known.operating_cash_flow, report_date_str)
+            capex = _nearest(known.capex, report_date_str)
+            shares = _nearest_shares(known.shares, report_date_str)
 
             roe = _safe_divide(net_income, equity)
             debt_equity = _safe_divide(liabilities, equity)  # broad definition: total liabilities / equity
@@ -284,8 +232,8 @@ class SECEdgarProvider:
                 market_cap, cap_reason = _lookup_market_cap(price_index, report_date_str, shares)
             market_cap_failure_reasons[cap_reason] += 1
 
-            interest_expense = _nearest(interest_expense_by_period, report_date_str)
-            income_tax = _nearest(income_tax_by_period, report_date_str)
+            interest_expense = _nearest(known.interest_expense, report_date_str)
+            income_tax = _nearest(known.income_tax, report_date_str)
 
             ebitda = None
             if op_income is not None:
@@ -325,12 +273,11 @@ class SECEdgarProvider:
             else:
                 fcf_yield_failure_reasons["ok"] += 1
 
-            if eps is not None:
-                eps_history.append((report_date_str, eps))
-            earnings_variance = _trailing_eps_stdev(eps_history, report_date_str)
+            earnings_variance = _trailing_eps_stdev(known.eps_history(), report_date_str)
 
             try:
-                report_date_obj = datetime.fromisoformat(report_date_str[:10]).date()
+                report_date_obj = date.fromisoformat(report_date_str[:10])
+                filed_date_obj = date.fromisoformat(filed_date_str[:10])
             except ValueError:
                 continue
 
@@ -338,7 +285,7 @@ class SECEdgarProvider:
                 FundamentalsRow(
                     ticker=ticker,
                     report_date=report_date_obj,
-                    filed_date=report_date_obj,  # EDGAR doesn't give a clean per-metric filed date in this view; see note below
+                    filed_date=filed_date_obj,
                     roe=roe,
                     ev_ebitda=ev_ebitda,
                     fcf_yield=fcf_yield,
@@ -348,39 +295,218 @@ class SECEdgarProvider:
             )
 
         _warn_if_mostly_missing(ticker, missing_field_counts, len(results))
+        latest = _collect_known_facts(us_gaap, dei, known_on=filing_dates[-1])
         _warn_if_market_cap_mostly_failed(
-            ticker, market_cap_failure_reasons, shares_source, len(results), shares_by_period, report_dates
+            ticker, market_cap_failure_reasons, latest.shares_source, len(results),
+            latest.shares, [report_date_str for report_date_str, _, _ in periods],
         )
         _warn_if_ev_ebitda_mostly_failed(ticker, ev_ebitda_failure_reasons, len(results))
         _warn_if_fcf_yield_mostly_failed(ticker, fcf_yield_failure_reasons, len(results))
         return results
 
 
-def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:
+@dataclass
+class _KnownFacts:
+    """Every XBRL input to the ratios, as {period end: value}, holding only
+    periods disclosed on or before one date, at the version known then
+    (share counts excepted, see _collect_share_counts)."""
+
+    net_income: Dict[str, float]
+    equity: Dict[str, float]
+    liabilities: Dict[str, float]
+    cash: Dict[str, float]
+    operating_income: Dict[str, float]
+    depreciation: Dict[str, float]
+    interest_expense: Dict[str, float]
+    income_tax: Dict[str, float]
+    operating_cash_flow: Dict[str, float]
+    capex: Dict[str, float]
+    eps: Dict[str, float]
+    shares: Dict[str, float]
+    shares_source: str
+    report_dates: List[str]
+
+    def eps_history(self) -> List[Tuple[str, float]]:
+        history = ((d, _nearest(self.eps, d)) for d in self.report_dates)
+        return [(d, eps) for d, eps in history if eps is not None]
+
+
+def _collect_known_facts(us_gaap: dict, dei: dict, known_on: str) -> _KnownFacts:
+    """`known_on` limits which VERSIONS of a fact are visible, never which
+    tag is read: that is chosen per company from its whole history (see
+    _tag_in_use). Re-choosing at each date would let a fallback stand in
+    for a tag the company simply hadn't adopted yet."""
+    net_income = _collect_duration_facts(us_gaap, _NET_INCOME_TAGS, known_on)
+    equity = _collect_instant_facts(us_gaap, _EQUITY_TAGS, known_on)
+    liabilities = _collect_instant_facts(us_gaap, _LIABILITIES_TAGS, known_on)
+    if _tag_in_use(us_gaap, _LIABILITIES_TAGS) is None:
+        # Combined tag missing entirely (confirmed: WMT) — fall back to
+        # summing the split current/noncurrent pieces. Only produces a
+        # value for dates where at least one side is present; treats
+        # a genuinely-missing side as 0 rather than dropping the period,
+        # since many balance sheets legitimately have $0 in one of these.
+        current = _collect_instant_facts(us_gaap, _LIABILITIES_CURRENT_TAGS, known_on)
+        noncurrent = _collect_instant_facts(us_gaap, _LIABILITIES_NONCURRENT_TAGS, known_on)
+        liabilities = _sum_period_dicts(current, noncurrent)
+    cash = _collect_instant_facts(us_gaap, _CASH_TAGS, known_on)
+    operating_income = _collect_duration_facts(us_gaap, _OPERATING_INCOME_TAGS, known_on)
+    depreciation = _collect_duration_facts(us_gaap, _DEPRECIATION_TAGS, known_on)
+    interest_expense = _collect_duration_facts(us_gaap, _INTEREST_EXPENSE_TAGS, known_on)
+    income_tax = _collect_duration_facts(us_gaap, _INCOME_TAX_TAGS, known_on)
+    operating_cash_flow = _collect_duration_facts(us_gaap, _OPERATING_CASH_FLOW_TAGS, known_on)
+    capex = _collect_duration_facts(us_gaap, _CAPEX_TAGS, known_on)
+    eps = _collect_duration_facts(us_gaap, _EPS_TAGS, known_on)
+    # CONFIRMED (2026-07-14, WMT): committing to whichever source is
+    # non-empty FIRST silently throws away a better-covered source.
+    # WMT's us-gaap:CommonStockSharesOutstanding has data (6 points),
+    # but ALL of it comes from annual 10-Ks (~once per fiscal year) —
+    # `if not shares_us_gaap` only checks "is the dict empty," so a
+    # sparse-but-present us-gaap tag blocked the code from ever
+    # checking dei:EntityCommonStockSharesOutstanding, which for WMT
+    # has 69 points (nearly one per quarter). Merging both instant
+    # sources (rather than "first non-empty wins") means whichever
+    # source actually has a value for a given date gets used; where
+    # both have a value for the SAME date, us-gaap (a real
+    # balance-sheet fact) takes precedence over dei's cover-page
+    # disclosure, which is why it's merged second (later entries in a
+    # dict-merge win).
+    shares_us_gaap = _collect_share_counts(us_gaap, _SHARES_OUTSTANDING_TAGS, known_on)
+    shares_dei = _collect_share_counts(dei, _SHARES_OUTSTANDING_DEI_TAGS, known_on)
+    shares = {**shares_dei, **shares_us_gaap}
+    has_us_gaap = _tag_in_use(us_gaap, _SHARES_OUTSTANDING_TAGS) is not None
+    has_dei = _tag_in_use(dei, _SHARES_OUTSTANDING_DEI_TAGS) is not None
+    if has_us_gaap and has_dei:
+        shares_source = "us-gaap+dei (merged)"
+    elif has_us_gaap:
+        shares_source = "us-gaap"
+    elif has_dei:
+        shares_source = "dei"
+    else:
+        # Weighted-average is a DURATION concept, not instant — approximates
+        # a point-in-time count but isn't one. Used only because nothing
+        # more precise was found; flagged via shares_source so it's
+        # traceable if the resulting market cap looks off.
+        shares = _collect_share_counts(us_gaap, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS, known_on)
+        shares_source = "weighted-average (approximate)" if shares else "none found"
+
+    # Net income's period ends are the anchor set — it's the most
+    # universally-tagged duration concept.
+    anchor = equity if _tag_in_use(us_gaap, _NET_INCOME_TAGS) is None else net_income
+
+    return _KnownFacts(
+        net_income=net_income,
+        equity=equity,
+        liabilities=liabilities,
+        cash=cash,
+        operating_income=operating_income,
+        depreciation=depreciation,
+        interest_expense=interest_expense,
+        income_tax=income_tax,
+        operating_cash_flow=operating_cash_flow,
+        capex=capex,
+        eps=eps,
+        shares=shares,
+        shares_source=shares_source,
+        report_dates=sorted(anchor),
+    )
+
+
+def _filing_dates(ticker: str, us_gaap: dict) -> List[str]:
+    """Every date on which this company filed a net income, equity or EPS
+    figure, ascending. A fact with no filing date can't be placed in time,
+    so it is never used — reported here rather than given a guessed date."""
+    entries = [
+        entry
+        for tag in _NET_INCOME_TAGS + _EQUITY_TAGS + _EPS_TAGS
+        for unit_values in us_gaap.get(tag, {}).get("units", {}).values()
+        for entry in unit_values
+    ]
+    undated = sum(1 for entry in entries if not entry.get("filed"))
+    if undated:
+        print(
+            f"WARNING: ignoring {undated}/{len(entries)} net income/equity/EPS facts for "
+            f"{ticker} with no filing date — can't tell when they became public.",
+            file=sys.stderr,
+        )
+    return sorted({entry["filed"] for entry in entries if entry.get("filed")})
+
+
+def _periods_as_first_filed(
+    us_gaap: dict, dei: dict, filing_dates: List[str]
+) -> List[Tuple[str, str, _KnownFacts]]:
+    """Replays a company's filings in date order. Returns one (period end,
+    filing date, facts known on that date) per period, ascending, taken at
+    the filing that FIRST disclosed the period. A later restatement
+    therefore can't alter an earlier row.
+
+    A period must have ended before the filing that reports it. Anything
+    else is a mistyped date, which would otherwise look like the ticker's
+    newest report forever."""
+    periods = {}
+    for filed in filing_dates:
+        known = _collect_known_facts(us_gaap, dei, known_on=filed)
+        for period_end in known.report_dates:
+            if period_end not in periods and period_end < filed:
+                periods[period_end] = (period_end, filed, known)
+    return [periods[period_end] for period_end in sorted(periods)]
+
+
+def _facts_for_tag(taxonomy: dict, tag: str) -> List[dict]:
+    """Every usable fact filed under `tag`, across all its units. One with
+    no filing date isn't usable: nothing shows when it became public."""
+    return [
+        entry
+        for unit_values in taxonomy.get(tag, {}).get("units", {}).values()
+        for entry in unit_values
+        if entry.get("end") is not None and entry.get("val") is not None and entry.get("filed")
+    ]
+
+
+def _tag_in_use(taxonomy: dict, candidate_tags: tuple) -> Optional[str]:
+    """The first candidate tag this company has ever filed a fact under."""
+    return next((tag for tag in candidate_tags if _facts_for_tag(taxonomy, tag)), None)
+
+
+def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple, known_on: str) -> Dict[str, float]:
     """Duration concepts (income statement items) have start+end dates.
     Keyed by `end` date — the period's closing date, used as this
-    system's report_date anchor."""
-    for tag in candidate_tags:
-        concept = taxonomy.get(tag)
-        if not concept:
+    system's report_date anchor. Only facts filed on or before `known_on`
+    are visible.
+
+    Several facts can share an end date. The latest `start` wins (a
+    10-Q's three months over its year-to-date figure), then the latest
+    filing. EDGAR usually lists facts in that order already, but not
+    always (confirmed: WMT shares outstanding), so it's compared here."""
+    tag = _tag_in_use(taxonomy, candidate_tags)
+    if tag is None:
+        return {}
+    by_period = {}
+    for entry in _facts_for_tag(taxonomy, tag):
+        if entry["filed"] > known_on:
             continue
-        by_period = {}
-        for unit_values in concept.get("units", {}).values():
-            for entry in unit_values:
-                end = entry.get("end")
-                val = entry.get("val")
-                if end is not None and val is not None:
-                    by_period[end] = val
-        if by_period:
-            return by_period
-    return {}
+        end = entry["end"]
+        version = (entry.get("start") or "", entry["filed"])
+        if end not in by_period or version >= by_period[end][0]:
+            by_period[end] = (version, entry["val"])
+    return {end: val for end, (_, val) in by_period.items()}
 
 
-def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:
+def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple, known_on: str) -> Dict[str, float]:
     """Instant concepts (balance sheet items) only have an `end` date
     (a point in time, not a period) — same dict shape as duration facts
     so both can be looked up the same way."""
-    return _collect_duration_facts(taxonomy, candidate_tags)
+    return _collect_duration_facts(taxonomy, candidate_tags, known_on)
+
+
+def _collect_share_counts(taxonomy: dict, candidate_tags: tuple, known_on: str) -> Dict[str, float]:
+    """Share counts disclosed by `known_on`, at their LATEST filed value.
+    The one deliberate exception to using the version known at the time:
+    price_history.close is split-adjusted to today, so the count it's
+    multiplied by has to be too. Only helps where a later filing repeats
+    the count on the new basis; other pre-split counts stay unadjusted."""
+    disclosed = _collect_duration_facts(taxonomy, candidate_tags, known_on)
+    latest = _collect_duration_facts(taxonomy, candidate_tags, known_on=date.max.isoformat())
+    return {end: latest[end] for end in disclosed}
 
 
 def _sum_period_dicts(a: Dict[str, float], b: Dict[str, float]) -> Dict[str, float]:

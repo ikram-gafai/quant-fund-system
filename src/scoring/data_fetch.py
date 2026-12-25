@@ -88,7 +88,6 @@ def fetch_latest_fundamentals(conn, as_of: Optional[date] = None) -> pd.DataFram
                        fcf_yield, debt_equity, earnings_variance
                 FROM fundamentals
                 WHERE filed_date <= %s
-                ORDER BY ticker, filed_date ASC
                 """,
                 (as_of,),
             )
@@ -99,5 +98,9 @@ def fetch_latest_fundamentals(conn, as_of: Optional[date] = None) -> pd.DataFram
     )
     if df.empty:
         return df
-    # Keep only the latest known-as-of-`as_of` row per ticker.
+    # Keep only the newest reporting PERIOD known as-of `as_of` per ticker.
+    # Not the newest filed_date: one filing can disclose several periods
+    # (a company's first XBRL 10-K also carries its prior years), so
+    # filed_date has ties.
+    df = df.sort_values(["ticker", "report_date"])
     return df.groupby("ticker", as_index=False).tail(1).reset_index(drop=True)

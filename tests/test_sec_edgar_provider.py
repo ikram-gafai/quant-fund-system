@@ -5,6 +5,11 @@ from unittest.mock import MagicMock, patch
 from src.providers.price_provider_base import PriceProviderError
 from src.providers.sec_edgar_provider import SECEdgarProvider, _pad_cik
 
+# Real companyfacts entries always carry the date they were filed. These
+# fixtures model one filing covering every period; TestPointInTime below
+# covers facts arriving across several.
+_FILED = "2026-02-15"
+
 
 def _fake_company_facts(net_income=None, equity=None, liabilities=None, cash=None,
                           op_income=None, depreciation=None, op_cash_flow=None,
@@ -23,13 +28,13 @@ def _fake_company_facts(net_income=None, equity=None, liabilities=None, cash=Non
     dei = {}
 
     def duration_concept(entries):
-        return {"units": {"USD": [{"start": s, "end": e, "val": v} for s, e, v in entries]}}
+        return {"units": {"USD": [{"start": s, "end": e, "val": v, "filed": _FILED} for s, e, v in entries]}}
 
     def instant_concept(entries):
-        return {"units": {"USD": [{"end": e, "val": v} for e, v in entries]}}
+        return {"units": {"USD": [{"end": e, "val": v, "filed": _FILED} for e, v in entries]}}
 
     def instant_shares_concept(entries):
-        return {"units": {"shares": [{"end": e, "val": v} for e, v in entries]}}
+        return {"units": {"shares": [{"end": e, "val": v, "filed": _FILED} for e, v in entries]}}
 
     if net_income:
         us_gaap[net_income_tag] = duration_concept(net_income)
@@ -147,7 +152,7 @@ class TestSECEdgarProvider(unittest.TestCase):
         )
         # op_income tagged a couple days off from net_income's end date
         facts["facts"]["us-gaap"]["OperatingIncomeLoss"] = {
-            "units": {"USD": [{"start": "2025-10-02", "end": "2025-12-30", "val": 1200000}]}
+            "units": {"USD": [{"start": "2025-10-02", "end": "2025-12-30", "val": 1200000, "filed": _FILED}]}
         }
         mock_fetch.return_value = facts
         conn = MagicMock()
@@ -402,10 +407,10 @@ class TestSECEdgarProvider(unittest.TestCase):
             equity=[("2025-12-31", 10000000)],
         )
         facts["facts"]["us-gaap"]["LiabilitiesCurrent"] = {
-            "units": {"USD": [{"end": "2025-12-31", "val": 3000000}]}
+            "units": {"USD": [{"end": "2025-12-31", "val": 3000000, "filed": _FILED}]}
         }
         facts["facts"]["us-gaap"]["LiabilitiesNoncurrent"] = {
-            "units": {"USD": [{"end": "2025-12-31", "val": 2000000}]}
+            "units": {"USD": [{"end": "2025-12-31", "val": 2000000, "filed": _FILED}]}
         }
         mock_fetch.return_value = facts
 
@@ -537,7 +542,7 @@ class TestSECEdgarProvider(unittest.TestCase):
             # no shares=... passed under any of the normal tags
         )
         facts["facts"]["us-gaap"]["WeightedAverageNumberOfDilutedSharesOutstanding"] = {
-            "units": {"shares": [{"start": "2025-10-01", "end": "2025-12-31", "val": 500}]}
+            "units": {"shares": [{"start": "2025-10-01", "end": "2025-12-31", "val": 500, "filed": _FILED}]}
         }
         mock_fetch.return_value = facts
         conn = MagicMock()
@@ -626,6 +631,222 @@ class TestSECEdgarProvider(unittest.TestCase):
 
         printed = " ".join(str(c) for c in mock_print.call_args_list)
         self.assertNotIn("market cap never computed", printed)
+
+
+def _fact(end, val, filed, start=None):
+    """One companyfacts entry. `filed` is explicit because it is what
+    these tests are about; `start` is present only on duration facts."""
+    entry = {"end": end, "val": val, "filed": filed}
+    if start:
+        entry["start"] = start
+    if filed is None:
+        del entry["filed"]
+    return entry
+
+
+def _company_facts(dei=None, **us_gaap):
+    def concepts(by_tag):
+        return {tag: {"units": {"USD": entries}} for tag, entries in by_tag.items()}
+
+    return {"facts": {"us-gaap": concepts(us_gaap), "dei": concepts(dei or {})}}
+
+
+def _filed_by(facts, cutoff):
+    """The same company as EDGAR would have shown it on `cutoff`."""
+    return {"facts": {
+        taxonomy: {
+            tag: {"units": {
+                unit: [e for e in entries if e["filed"] <= cutoff]
+                for unit, entries in concept["units"].items()
+            }}
+            for tag, concept in concepts.items()
+        }
+        for taxonomy, concepts in facts["facts"].items()
+    }}
+
+
+class TestPointInTime(unittest.TestCase):
+    """DESIGN.md §8.2: a fundamentals row must hold only what had been
+    filed by its filed_date. Synthetic company with a fiscal year ending
+    2024-12-31; later filings repeat earlier periods as comparatives, as
+    real 10-Qs and 10-Ks do."""
+
+    def _rows(self, facts, conn=None):
+        provider = SECEdgarProvider(user_agent="test test@example.com")
+        with patch.object(SECEdgarProvider, "_fetch_company_facts", return_value=facts):
+            return provider.fetch_fundamentals("TEST", "1", conn=conn)
+
+    def _restated_history(self):
+        """FY2024 10-K filed 2025-02-20, then two 10-Qs. The Q2 10-Q
+        restates year-end equity from 1000 down to 800."""
+        return _company_facts(
+            NetIncomeLoss=[
+                _fact("2024-12-31", 100, "2025-02-20", start="2024-01-01"),
+                _fact("2025-03-31", 30, "2025-05-01", start="2025-01-01"),
+                _fact("2025-06-30", 40, "2025-08-01", start="2025-04-01"),
+            ],
+            StockholdersEquity=[
+                _fact("2024-12-31", 1000, "2025-02-20"),
+                _fact("2024-12-31", 1000, "2025-05-01"),
+                _fact("2024-12-31", 800, "2025-08-01"),
+                _fact("2025-03-31", 1030, "2025-05-01"),
+                _fact("2025-06-30", 870, "2025-08-01"),
+            ],
+            EarningsPerShareDiluted=[
+                _fact("2024-12-31", 1.0, "2025-02-20", start="2024-01-01"),
+                _fact("2025-03-31", 0.3, "2025-05-01", start="2025-01-01"),
+                _fact("2025-06-30", 0.4, "2025-08-01", start="2025-04-01"),
+            ],
+        )
+
+    def test_filed_date_is_the_sec_filing_date_not_the_period_end(self):
+        rows = self._rows(self._restated_history())
+        self.assertEqual(
+            [(r.report_date, r.filed_date) for r in rows],
+            [
+                (date(2024, 12, 31), date(2025, 2, 20)),
+                (date(2025, 3, 31), date(2025, 5, 1)),
+                (date(2025, 6, 30), date(2025, 8, 1)),
+            ],
+        )
+
+    def test_comparatives_in_a_later_filing_do_not_delay_availability(self):
+        # The trap in simply copying `filed` off the surviving fact: next
+        # year's 10-K repeats this year's figure, so "last one wins" would
+        # date FY2024 to 2026 and hide it from a whole year of backtests.
+        rows = self._rows(_company_facts(
+            NetIncomeLoss=[
+                _fact("2024-12-31", 100, "2025-02-20", start="2024-01-01"),
+                _fact("2024-12-31", 100, "2026-02-19", start="2024-01-01"),
+            ],
+            StockholdersEquity=[_fact("2024-12-31", 1000, "2025-02-20")],
+        ))
+        self.assertEqual([r.filed_date for r in rows], [date(2025, 2, 20)])
+
+    def test_restatement_does_not_rewrite_the_originally_filed_row(self):
+        year_end = self._rows(self._restated_history())[0]
+        self.assertAlmostEqual(year_end.roe, 100 / 1000)  # not 100 / 800
+
+    def test_later_rows_use_the_restated_value_once_it_is_filed(self):
+        # The balance sheet date missing from the Q2 filing falls back to
+        # the prior year end, which by then has been restated.
+        facts = self._restated_history()
+        equity = facts["facts"]["us-gaap"]["StockholdersEquity"]["units"]["USD"]
+        equity[:] = [e for e in equity if e["end"] == "2024-12-31"]
+        rows = self._rows(facts)
+        self.assertAlmostEqual(rows[1].roe, 30 / 1000)
+        self.assertAlmostEqual(rows[2].roe, 40 / 800)
+
+    def test_later_filings_never_change_rows_already_known(self):
+        """The invariant behind all of the above: ingesting on day T and
+        filtering a later ingestion to filed_date <= T must agree. If they
+        differ, a backtest is seeing something day T could not."""
+        facts = self._restated_history()
+        everything = [vars(r) for r in self._rows(facts)]
+        for cutoff in ("2025-02-20", "2025-04-30", "2025-05-01", "2025-08-01"):
+            with self.subTest(cutoff=cutoff):
+                as_ingested_then = [vars(r) for r in self._rows(_filed_by(facts, cutoff))]
+                as_filtered_now = [r for r in everything if r["filed_date"] <= date.fromisoformat(cutoff)]
+                self.assertEqual(as_ingested_then, as_filtered_now)
+
+    def test_input_first_disclosed_later_is_null_not_backfilled(self):
+        rows = self._rows(_company_facts(
+            NetIncomeLoss=[_fact("2024-12-31", 100, "2025-02-20", start="2024-01-01")],
+            StockholdersEquity=[_fact("2024-12-31", 1000, "2025-02-20")],
+            Liabilities=[_fact("2024-12-31", 500, "2025-04-15")],  # only in a later amendment
+        ))
+        self.assertAlmostEqual(rows[0].roe, 0.1)
+        self.assertIsNone(rows[0].debt_equity)
+
+    def test_earnings_variance_ignores_later_eps_restatement(self):
+        facts = self._restated_history()
+        facts["facts"]["us-gaap"]["EarningsPerShareDiluted"]["units"]["USD"].append(
+            _fact("2024-12-31", 9.0, "2025-08-01", start="2024-01-01")
+        )
+        rows = self._rows(facts)
+        self.assertAlmostEqual(rows[1].earnings_variance, 0.35)  # pstdev(1.0, 0.3)
+        self.assertGreater(rows[2].earnings_variance, 1.0)  # restated 9.0 is known by now
+
+    def _fcf_yield_at_price_10(self, shares):
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [(date(2024, 12, 31), 10.0)]
+        rows = self._rows(_company_facts(
+            NetIncomeLoss=[_fact("2024-12-31", 100, "2025-02-20", start="2024-01-01")],
+            StockholdersEquity=[_fact("2024-12-31", 1000, "2025-02-20")],
+            NetCashProvidedByUsedInOperatingActivities=[
+                _fact("2024-12-31", 100, "2025-02-20", start="2024-01-01")],
+            CommonStockSharesOutstanding=shares,
+        ), conn=conn)
+        return rows[0].fcf_yield
+
+    def test_share_count_follows_a_later_split_like_the_price_does(self):
+        # price_history.close is split-adjusted to today, so a pre-split
+        # count against it would be wrong by the split ratio (NVDA FY2024
+        # by 10x). A split changes no market cap, so this isn't look-ahead.
+        self.assertAlmostEqual(self._fcf_yield_at_price_10([
+            _fact("2024-12-31", 100, "2025-02-20"),
+            _fact("2024-12-31", 200, "2026-02-19"),  # same count after a 2:1 split
+        ]), 100 / (10.0 * 200))
+
+    def test_share_count_for_a_date_not_yet_disclosed_is_not_used(self):
+        self.assertIsNone(self._fcf_yield_at_price_10([_fact("2025-01-20", 100, "2025-05-01")]))
+
+    def test_liabilities_tag_adopted_later_does_not_trigger_the_split_tag_fallback(self):
+        # Seen live: NVDA tagged only LiabilitiesCurrent until 2016. Falling
+        # back for those early periods would pass current liabilities off as
+        # the total, so they stay NULL.
+        rows = self._rows(_company_facts(
+            NetIncomeLoss=[
+                _fact("2024-12-31", 100, "2025-02-20", start="2024-01-01"),
+                _fact("2025-03-31", 30, "2025-05-01", start="2025-01-01"),
+            ],
+            StockholdersEquity=[
+                _fact("2024-12-31", 1000, "2025-02-20"),
+                _fact("2025-03-31", 1000, "2025-05-01"),
+            ],
+            LiabilitiesCurrent=[
+                _fact("2024-12-31", 200, "2025-02-20"),
+                _fact("2025-03-31", 200, "2025-05-01"),
+            ],
+            Liabilities=[_fact("2025-03-31", 600, "2025-05-01")],
+        ))
+        self.assertEqual([r.debt_equity for r in rows], [None, 0.6])
+
+    def test_version_choice_does_not_depend_on_edgar_listing_order(self):
+        # Seen live: WMT lists some facts out of filing order.
+        facts = self._restated_history()
+        expected = [vars(r) for r in self._rows(facts)]
+        for concept in facts["facts"]["us-gaap"].values():
+            concept["units"]["USD"].reverse()
+        self.assertEqual([vars(r) for r in self._rows(facts)], expected)
+
+    @patch("src.providers.sec_edgar_provider.print")
+    def test_facts_without_a_filing_date_are_dropped_and_reported(self, mock_print):
+        # No filing date means no evidence of when it became public. Guessing
+        # one would be imputation, so the period is left out, loudly.
+        rows = self._rows(_company_facts(
+            NetIncomeLoss=[
+                _fact("2024-12-31", 100, "2025-02-20", start="2024-01-01"),
+                _fact("2025-03-31", 30, None, start="2025-01-01"),
+            ],
+            StockholdersEquity=[_fact("2024-12-31", 1000, "2025-02-20")],
+        ))
+        self.assertEqual([r.report_date for r in rows], [date(2024, 12, 31)])
+        printed = " ".join(str(c) for c in mock_print.call_args_list)
+        self.assertIn("no filing date", printed)
+
+    def test_period_ending_on_or_after_its_filing_date_is_rejected(self):
+        # A mistyped period end would otherwise sort as this ticker's
+        # newest report and win every as-of lookup from then on.
+        rows = self._rows(_company_facts(
+            NetIncomeLoss=[
+                _fact("2024-12-31", 100, "2025-02-20", start="2024-01-01"),
+                _fact("2042-12-31", 100, "2025-02-20", start="2024-01-01"),
+            ],
+            StockholdersEquity=[_fact("2024-12-31", 1000, "2025-02-20")],
+        ))
+        self.assertEqual([r.report_date for r in rows], [date(2024, 12, 31)])
 
 
 if __name__ == "__main__":
